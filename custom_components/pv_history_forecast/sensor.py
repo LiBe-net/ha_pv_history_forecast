@@ -25,6 +25,7 @@ from homeassistant.helpers.template import Template
 from homeassistant.helpers.entity import generate_entity_id
 from homeassistant.helpers.event import async_call_later, async_track_state_change_event
 from homeassistant.helpers.restore_state import RestoreEntity
+from homeassistant.util import dt as dt_util
 from sqlalchemy import create_engine, text
 
 from . import const as _const
@@ -49,9 +50,11 @@ from .const import (
     DEFAULT_VALUE_TEMPLATE_MIN,
     DEFAULT_VALUE_TEMPLATE_MAX,
     DEFAULT_VALUE_TEMPLATE_TOMORROW,
+    DEFAULT_TODAY_PERFORMANCE_TEMPLATE,
     DEFAULT_LOVELACE_TEMPLATE_REMAINING_TODAY,
     DEFAULT_LOVELACE_TEMPLATE_TOMORROW,
     DEFAULT_SQL_QUERY,
+    DEFAULT_DELTA_SQL_QUERY,
     DEFAULT_UNIT_OF_MEASUREMENT,
     DEFAULT_DEVICE_CLASS,
     DEFAULT_STATE_CLASS,
@@ -61,6 +64,12 @@ from .const import (
 )
 from .coordinator import WeatherCoordinator
 from .forecast_fields import resolve_forecast_field_value
+from .history_filters import (
+    analyze_history,
+    implausible_yield_cap,
+    normalize_daily_summary,
+    summarize_today_performance,
+)
 
 CONF_RETUNE = _const.CONF_RETUNE
 DEFAULT_RETUNE = bool(_const.DEFAULT_RETUNE)
@@ -165,6 +174,23 @@ def _utcnow_iso() -> str:
     return datetime.now(timezone.utc).isoformat(timespec="seconds").replace("+00:00", "Z")
 
 
+def _restored_same_day_ema_time(last_state: Any) -> datetime | None:
+    """Return the local time of a restored numeric state if it is from today.
+
+    A restart during the day then continues the smoothing (rise limit, no
+    increase for the minimum) instead of adopting the raw value like on a new day.
+    """
+    if last_state is None or last_state.state in ("unknown", "unavailable", "", None):
+        return None
+    try:
+        float(last_state.state)
+    except (TypeError, ValueError):
+        return None
+    restored = dt_util.as_local(last_state.last_updated).replace(tzinfo=None)
+    if restored.date() != datetime.now().date():
+        return None
+    return restored
+
 
 def _apply_adaptive_ema_smoothing(
     new_val: float | str | None,
@@ -175,6 +201,8 @@ def _apply_adaptive_ema_smoothing(
     step_count: int = 0,
     up_hold_cycles: int = 3,
     prevent_increase: bool = False,
+    max_increase_per_hour: float | None = None,
+    elapsed_seconds: float | None = None,
 ) -> tuple[float | str | None, int]:
     """Apply adaptive EMA smoothing with smooth S-curve convergence.
 
@@ -287,6 +315,26 @@ def _apply_adaptive_ema_smoothing(
         base_cap = pv_max * 0.02 if pv_max > 0 else ref_val * 0.02
         cap = base_cap * (0.5 + 0.5 * ease_in)
     delta = max(min(delta, cap), -cap)
+
+    # Optional hard rate limit for upward movement.
+    #
+    # The forecast value is energy in kWh, therefore a rise of
+    # 1.0 kWh per hour corresponds to a slope of 1 kW.
+    # Downward movement is intentionally not rate-limited.
+    if is_up and max_increase_per_hour is not None:
+        try:
+            elapsed = float(elapsed_seconds) if elapsed_seconds is not None else 300.0
+        except (TypeError, ValueError):
+            elapsed = 300.0
+
+        # On the first EMA call after restart the elapsed time may be unknown
+        # or infinite. Use one normal 5-minute interval in that case so a
+        # restart cannot cause a large upward jump.
+        if not math.isfinite(elapsed) or elapsed <= 0.0:
+            elapsed = 300.0
+
+        rise_cap = max(float(max_increase_per_hour), 0.0) * elapsed / 3600.0
+        delta = min(delta, rise_cap)
 
     return round(old_f + delta, 3), new_step_count
 
@@ -622,6 +670,12 @@ class SQLPVForecastSensor(SensorEntity, RestoreEntity):
         # Time of the last EMA smoothing call (used to scale alpha if updates
         # happen more frequently than 5 minutes).
         self._last_ema_time: datetime | None = None
+        # Last history-filter results that were logged (log only on change).
+        self._logged_history_outliers: list[str] = []
+        self._logged_history_snow: list[str] = []
+        self._logged_snow_state: tuple | None = None
+        # Today's production-so-far evaluation for the tomorrow forecast (snow cover).
+        self._today_performance: dict[str, Any] | None = None
 
         # Use configured name as entity ID
         self.entity_id = generate_entity_id("sensor.{}", name, hass=hass)
@@ -642,7 +696,14 @@ class SQLPVForecastSensor(SensorEntity, RestoreEntity):
                     self._attr_native_value = float(last_state.state)
                 except (TypeError, ValueError):
                     self._attr_native_value = last_state.state
+            restored_at = _restored_same_day_ema_time(last_state)
+            if restored_at is not None:
+                self._last_ema_date = restored_at.strftime("%Y-%m-%d")
+                self._last_ema_time = restored_at
             attrs = last_state.attributes or {}
+            today_perf = attrs.get("today_performance")
+            if isinstance(today_perf, dict) and today_perf.get("date") == datetime.now().strftime("%Y-%m-%d"):
+                self._today_performance = dict(today_perf)
             last_tune_day = attrs.get("retune_last_tune_day")
             last_params = attrs.get("retune_params")
             # Detect retune enable/disable transition:
@@ -846,34 +907,9 @@ FROM vars
 
             pv_entities = self._sensor_pv if isinstance(self._sensor_pv, list) else [self._sensor_pv]
             pv_sql_list = ", ".join(f"'{entity}'" for entity in pv_entities if entity)
+            # Same reset-safe calculation as the live value in the hourly full query.
             self._delta_sql_query = text(
-                f"""
-WITH pv_stat_ids AS (
-    SELECT id,
-           (SELECT metadata_id FROM states_meta WHERE entity_id = statistic_id) AS states_metadata_id,
-           CASE WHEN unit_of_measurement = 'Wh' THEN 1000.0 ELSE 1.0 END AS divisor
-    FROM statistics_meta
-    WHERE statistic_id IN ({pv_sql_list or "''"})
-)
-SELECT COALESCE(SUM(
-    (CAST(s_now.state AS FLOAT) - CAST(s_hour.state AS FLOAT)) / pvi.divisor
-), 0.0)
-FROM pv_stat_ids pvi
-JOIN states s_now ON s_now.metadata_id = pvi.states_metadata_id
-  AND s_now.state_id = (
-      SELECT MAX(state_id) FROM states
-      WHERE metadata_id = pvi.states_metadata_id
-        AND state NOT IN ('unknown', 'unavailable', '')
-  )
-JOIN states s_hour ON s_hour.metadata_id = pvi.states_metadata_id
-  AND s_hour.state_id = (
-      SELECT state_id FROM states
-      WHERE metadata_id = pvi.states_metadata_id
-        AND last_updated_ts <= (strftime('%s', 'now') / 3600) * 3600
-        AND state NOT IN ('unknown', 'unavailable', '')
-      ORDER BY last_updated_ts DESC LIMIT 1
-  )
-"""
+                DEFAULT_DELTA_SQL_QUERY.format(sensor_pv_list=pv_sql_list or "''")
             )
 
             _LOGGER.debug(
@@ -943,6 +979,8 @@ JOIN states s_hour ON s_hour.metadata_id = pvi.states_metadata_id
                 try:
                     self._raw_data = json.loads(result)
                     if isinstance(self._raw_data, dict):
+                        self._clean_history(self._raw_data, pv_max)
+                        self._update_today_performance(self._raw_data, today_str, pv_max)
                         self._raw_data["generated_for_date"] = today_str
                         self._raw_data["generated_at_local"] = generated_at
                         result = json.dumps(self._raw_data)
@@ -1009,7 +1047,13 @@ JOIN states s_hour ON s_hour.metadata_id = pvi.states_metadata_id
                         new_val, self._attr_native_value, pv_max,
                         day_reset=is_day_reset,
                         step_count=self._last_ema_step,
-                        prevent_increase=True,
+                        prevent_increase=False,
+                        max_increase_per_hour=1.0,
+                        elapsed_seconds=(
+                            time_since_ema
+                            if math.isfinite(time_since_ema) and time_since_ema > 0.0
+                            else 300.0
+                        ),
                     )
                     if new_val is not None:
                         self._attr_native_value = smoothed
@@ -1070,6 +1114,108 @@ JOIN states s_hour ON s_hour.metadata_id = pvi.states_metadata_id
             self._attr_available = self._attr_native_value is not None
         finally:
             self._update_in_progress = False
+
+    def _clean_history(self, data: dict[str, Any], pv_max: float) -> None:
+        """Remove implausible and blocked (snow) days and derive the snow state.
+
+        Runs once per full SQL result; the 5-minute delta path re-parses the
+        already cleaned JSON (marked with ``history_cleaned``) and must not clean
+        it again.
+        """
+        if "daily_summary" not in data or data.get("history_cleaned"):
+            return
+        forecast = data.get("forecast") if isinstance(data.get("forecast"), dict) else {}
+
+        def _temp(block: str) -> float | None:
+            try:
+                return float((forecast.get(block) or {}).get("temp"))
+            except (TypeError, ValueError):
+                return None
+
+        result = analyze_history(
+            normalize_daily_summary(data.get("daily_summary")),
+            params=self._retune_params,
+            latitude=float(self.hass.config.latitude),
+            pv_max=pv_max,
+            today_sensors=data.get("pv_today_sensors"),
+            today_temp=_temp("remaining"),
+            tomorrow_temp=_temp("next_day_total"),
+        )
+        data["daily_summary"] = result["kept"]
+        data["snow_blocked"] = result["blocked"]
+        data["snow_state"] = result["snow_state"]
+        data["history_cleaned"] = True
+
+        names = data.get("pv_sensor_names") if isinstance(data.get("pv_sensor_names"), dict) else {}
+
+        def _name(key: str) -> str:
+            return str(names.get(key, key))
+
+        notes = [f"{day}={y:.1f}kWh" for day, y in result["outliers"]]
+        if notes and notes != self._logged_history_outliers:
+            _LOGGER.warning(
+                "%s: ignoring %d day(s) with implausible PV yield (energy counter "
+                "jump? can be corrected under Developer tools > Statistics): %s",
+                self.entity_id,
+                len(notes),
+                ", ".join(notes),
+            )
+            self._logged_history_outliers = notes
+        blocked_notes = [
+            f"{day} ({factor:.0%} of normal, {result['blocked_by'][day]})"
+            for day, factor in sorted(result["blocked"].items())
+        ]
+        if blocked_notes and blocked_notes != self._logged_history_snow:
+            _LOGGER.warning(
+                "%s: leaving out %d day(s) with snow on the panels (or an outage) "
+                "from the comparison days: %s",
+                self.entity_id,
+                len(blocked_notes),
+                ", ".join(blocked_notes),
+            )
+            self._logged_history_snow = blocked_notes
+        state = result["snow_state"]
+        state_key = (state["blocked_share"], state["since"], tuple(state["sensors"]))
+        if state_key != self._logged_snow_state and (state["blocked_share"] > 0 or self._logged_snow_state):
+            if state["blocked_share"] > 0:
+                _LOGGER.warning(
+                    "%s: snow on the panels since %s (%s, %.0f%% of the plant): rest of today "
+                    "and tomorrow are scaled to %.0f%%",
+                    self.entity_id,
+                    state["since"],
+                    ", ".join(_name(k) for k in state["sensors"]) or "whole plant",
+                    state["blocked_share"] * 100,
+                    state["factor_today"] * 100,
+                )
+            else:
+                _LOGGER.warning("%s: panels free of snow again", self.entity_id)
+            self._logged_snow_state = state_key
+
+    def _update_today_performance(self, data: dict[str, Any], today_str: str, pv_max: float) -> None:
+        """Evaluate today's production so far and hand it to the tomorrow forecast.
+
+        After sunset the template has nothing to evaluate; the last value of the
+        day is kept (and restored after a restart) so the evening forecast for
+        tomorrow still knows whether the panels are snow-covered.
+        """
+        try:
+            rendered = Template(DEFAULT_TODAY_PERFORMANCE_TEMPLATE, self.hass).async_render(
+                {
+                    "value": json.dumps(data),
+                    "latitude": self.hass.config.latitude,
+                    "pv_max_record": pv_max,
+                    "retune_params": self._retune_params,
+                },
+                parse_result=False,
+            )
+        except Exception as err:  # noqa: BLE001 - never break the main forecast
+            _LOGGER.debug("Production-so-far evaluation failed: %s", err)
+            rendered = None
+        perf = summarize_today_performance(rendered, today_str)
+        if perf is not None:
+            self._today_performance = perf
+        if self._today_performance and self._today_performance.get("date") == today_str:
+            data["today_performance"] = self._today_performance
 
     def _write_state_throttled(self, *, force: bool = False) -> None:
         """Write state with a 5-minute guard and avoid sparse attrs rows."""
@@ -1193,6 +1339,8 @@ JOIN states s_hour ON s_hour.metadata_id = pvi.states_metadata_id
             compact_retune_params[key] = value
         attrs["retune_params"] = compact_retune_params
         attrs["retune_last_tune_day"] = self._retune_last_tune_day
+        if self._today_performance is not None:
+            attrs["today_performance"] = self._today_performance
         return attrs
 
     @staticmethod
@@ -1311,8 +1459,45 @@ JOIN states s_hour ON s_hour.metadata_id = pvi.states_metadata_id
                     "precip": precip_val
                 }
             })
-        #_LOGGER.warning("Retune Pool: %d historical days successfully extracted for optimization", len(samples))
-        _LOGGER.info("Retune Pool: %d historical days successfully extracted for optimization", len(samples))
+        # Reject only extreme/implausible PV-yield outliers before optimization.
+        # The daily summary is already cleaned in _clean_history; this is the
+        # safety net for data that reached the retune another way.
+        raw_sample_count = len(samples)
+        outlier_cap = implausible_yield_cap(
+            [float(sample["total"]["pv_yield"]) for sample in samples],
+            pv_max,
+        )
+        if outlier_cap is not None:
+            rejected_samples = [
+                sample
+                for sample in samples
+                if float(sample["total"]["pv_yield"]) > outlier_cap
+            ]
+
+            if rejected_samples:
+                rejected_text = ", ".join(
+                    f'{sample["day"]}={float(sample["total"]["pv_yield"]):.1f}kWh'
+                    for sample in rejected_samples
+                )
+                _LOGGER.warning(
+                    "Retune ignored %d implausible PV-yield outlier(s) "
+                    "above %.1f kWh: %s",
+                    len(rejected_samples),
+                    outlier_cap,
+                    rejected_text,
+                )
+
+                samples = [
+                    sample
+                    for sample in samples
+                    if float(sample["total"]["pv_yield"]) <= outlier_cap
+                ]
+
+        _LOGGER.info(
+            "Retune Pool: %d historical days available, %d used for optimization",
+            raw_sample_count,
+            len(samples),
+        )
 
         if len(samples) < 10:
             _LOGGER.debug("Retune skipped: Insufficient historical days found (%d)", len(samples))
@@ -1604,11 +1789,30 @@ JOIN states s_hour ON s_hour.metadata_id = pvi.states_metadata_id
                 cos_doys[i] = math.cos((doy - 172) * 2 * pi_val / 365)
                 dls[i] = 12.0 + 4.0 * (latitude / 50.0) * cos_doys[i]
 
-            orig_t_grid, i_grid = np.meshgrid(orig_target_indices, np.arange(num_samples), indexing='ij')
-            valid_pair_mask = (orig_t_grid != i_grid)
-
             t_dt = [samples[idx]["_dt"] for idx in orig_target_indices]
             p_dt = [samples[idx]["_dt"] for idx in range(num_samples)]
+
+            # Strict chronological walk-forward validation:
+            # a target day may only use days that were already known before it.
+            target_ord = np.array(
+                [dt.toordinal() for dt in t_dt],
+                dtype=np.int32,
+            )[:, np.newaxis]
+            pool_ord = np.array(
+                [dt.toordinal() for dt in p_dt],
+                dtype=np.int32,
+            )[np.newaxis, :]
+            valid_pair_mask = pool_ord < target_ord
+
+            # top_n can currently reach 15. Do not score early targets for which
+            # fewer than 15 genuinely historical comparison days are available;
+            # otherwise argsort would have to fill the pool with masked entries.
+            min_backtest_history = int(bounds["top_n"][1])
+            score_target_mask = (
+                np.sum(valid_pair_mask, axis=1) >= min_backtest_history
+            )
+            if not np.any(score_target_mask):
+                return [float("inf")] * len(params_list)
             days_ago_mat = np.zeros((num_targets, num_samples))
             for t_idx, t_val in enumerate(t_dt):
                 for i_idx, p_val in enumerate(p_dt):
@@ -1635,7 +1839,7 @@ JOIN states s_hour ON s_hour.metadata_id = pvi.states_metadata_id
             diff_uv_term = np.abs(p_uv - t_uv) * 6.0 * uv_w
 
             target_actuals = actuals[orig_target_indices]
-            total_actual_yield = np.sum(target_actuals)
+            total_actual_yield = np.sum(target_actuals[score_target_mask])
 
             res_scores = []
             for params in params_list:
@@ -1681,7 +1885,9 @@ JOIN states s_hour ON s_hour.metadata_id = pvi.states_metadata_id
                     pred = np.minimum(pred, pv_max)
                 pred = np.maximum(pred, 0.0)
 
-                abs_err = np.abs(pred - target_actuals)
+                abs_err = np.abs(
+                    pred[score_target_mask] - target_actuals[score_target_mask]
+                )
                 score_val = np.sum(abs_err) / total_actual_yield if total_actual_yield > 0 else float("inf")
                 res_scores.append(score_val)
 
@@ -1937,6 +2143,10 @@ class PVForecastTemplateSensor(SensorEntity, RestoreEntity):
         except (TypeError, ValueError):
             self._attr_native_value = last_state.state
         self._attr_available = True
+        restored_at = _restored_same_day_ema_time(last_state)
+        if restored_at is not None:
+            self._last_ema_date = restored_at.strftime("%Y-%m-%d")
+            self._last_ema_time = restored_at
 
     async def async_update(self) -> None:
         """Update by reading raw JSON from the main sensor's attributes."""
